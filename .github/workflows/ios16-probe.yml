@@ -1,0 +1,387 @@
+name: iOS 16 JIT and memory probe
+
+# Builds a tiny test app in 10 variants (each with different permissions).
+# Runs when the "probe" branch is pushed, or by hand.
+on:
+  push:
+    branches: [probe]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - name: Write the probe sources
+        run: |
+          mkdir -p probe
+          cat > probe/probe_core.h <<'EOF_CORE'
+          // Plain C diagnostics for iOS 16: code-signing flags, JIT, memory ceiling.
+          #include <stdio.h>
+          #include <stdlib.h>
+          #include <string.h>
+          #include <stdarg.h>
+          #include <errno.h>
+          #include <unistd.h>
+          #include <fcntl.h>
+          #include <stdint.h>
+          #include <sys/mman.h>
+          #include <sys/types.h>
+          #include <dlfcn.h>
+          #ifdef __APPLE__
+          #include <sys/sysctl.h>
+          #include <os/proc.h>
+          #include <libkern/OSCacheControl.h>
+          extern int csops(pid_t pid, unsigned int ops, void *useraddr, size_t usersize);
+          extern int ptrace(int request, pid_t pid, void *addr, int data);
+          #else
+          // Linux stand-ins so this file can be syntax-checked off-device.
+          #define csops(a, b, c, d) (-1)
+          #define ptrace(a, b, c, d) (-1)
+          static size_t os_proc_available_memory(void) { return 0; }
+          static void sys_icache_invalidate(void *p, size_t n) { (void)p; (void)n; }
+          #ifndef MAP_ANON
+          #define MAP_ANON MAP_ANONYMOUS
+          #endif
+          #endif
+          #ifndef MAP_JIT
+          #define MAP_JIT 0x0800
+          #endif
+
+          typedef void (*probe_log_fn)(const char *line);
+
+          static char probe_state_path[1024];
+
+          static void probe_set_state_path(const char *path) {
+            snprintf(probe_state_path, sizeof probe_state_path, "%s", path);
+          }
+
+          // Written (and fsynced) before every risky step, so that if the system kills
+          // the app the next launch can say what it was doing.
+          static void probe_mark(const char *text) {
+            if (!probe_state_path[0]) return;
+            int fd = open(probe_state_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+            if (fd < 0) return;
+            (void)!write(fd, text, strlen(text));
+            fsync(fd);
+            close(fd);
+          }
+
+          static int probe_read_mark(char *out, size_t cap) {
+            out[0] = 0;
+            if (!probe_state_path[0]) return 0;
+            int fd = open(probe_state_path, O_RDONLY);
+            if (fd < 0) return 0;
+            ssize_t n = read(fd, out, cap - 1);
+            close(fd);
+            if (n < 0) n = 0;
+            out[n] = 0;
+            return (int)n;
+          }
+
+          __attribute__((format(printf, 3, 4)))
+          static void pr(char *buf, size_t cap, const char *fmt, ...) {
+            size_t len = strlen(buf);
+            if (len >= cap - 1) return;
+            va_list ap;
+            va_start(ap, fmt);
+            vsnprintf(buf + len, cap - len, fmt, ap);
+            va_end(ap);
+          }
+
+          static uint32_t probe_flags(int *rc_out) {
+            uint32_t flags = 0;
+            int rc = csops(getpid(), 0 /* CS_OPS_STATUS */, &flags, sizeof flags);
+            if (rc_out) *rc_out = rc;
+            return flags;
+          }
+
+          static void probe_print_flags(char *buf, size_t cap) {
+            static const struct { uint32_t bit; const char *name; } bits[] = {
+              {0x00000001, "VALID"}, {0x00000002, "ADHOC"}, {0x00000004, "GET_TASK_ALLOW"},
+              {0x00000100, "HARD"}, {0x00000200, "KILL"}, {0x00000800, "RESTRICT"},
+              {0x00001000, "ENFORCEMENT"}, {0x00004000, "ENTITLEMENTS_VALIDATED"},
+              {0x04000000, "PLATFORM_BINARY"}, {0x10000000, "DEBUGGED"}, {0x20000000, "SIGNED"},
+            };
+            int rc = 0;
+            uint32_t flags = probe_flags(&rc);
+            if (rc != 0) {
+              pr(buf, cap, "code-signing flags: csops failed (errno %d)\n", errno);
+              return;
+            }
+            pr(buf, cap, "code-signing flags: 0x%08x\n  ", flags);
+            for (size_t i = 0; i < sizeof bits / sizeof bits[0]; i++)
+              if (flags & bits[i].bit) pr(buf, cap, "%s ", bits[i].name);
+            pr(buf, cap, "\n  DEBUGGED (JIT allowed without a debugger-attach trick): %s\n",
+               (flags & 0x10000000) ? "YES" : "no");
+          }
+
+          static void probe_info(char *buf, size_t cap) {
+            pr(buf, cap, "pid %d\n", (int)getpid());
+            probe_print_flags(buf, cap);
+          #ifdef __APPLE__
+            uint64_t memsize = 0;
+            size_t len = sizeof memsize;
+            if (sysctlbyname("hw.memsize", &memsize, &len, NULL, 0) == 0)
+              pr(buf, cap, "installed RAM: %.2f GB\n", memsize / 1073741824.0);
+          #endif
+            pr(buf, cap, "memory this app may still use (os_proc_available_memory): %.0f MB\n",
+               os_proc_available_memory() / 1048576.0);
+          }
+
+          static int probe_try_exec(char *buf, size_t cap, void *p, const char *label, int use_wp) {
+            // arm64:  mov w0, #42 ; ret
+            static const uint32_t code[2] = {0x52800540u, 0xD65F03C0u};
+            void (*wp)(int) = (void (*)(int))dlsym(RTLD_DEFAULT, "pthread_jit_write_protect_np");
+            char step[160];
+            snprintf(step, sizeof step, "JIT test: running code from %s", label);
+            probe_mark(step);
+            if (use_wp && wp) wp(0);
+            memcpy(p, code, sizeof code);
+            if (use_wp && wp) wp(1);
+            sys_icache_invalidate(p, sizeof code);
+            int r = ((int (*)(void))p)();
+            probe_mark("none (last step finished)");
+            pr(buf, cap, "  %s: code ran and returned %d -> %s\n", label, r, r == 42 ? "WORKS" : "unexpected");
+            return r == 42;
+          }
+
+          static void probe_jit(char *buf, size_t cap) {
+            const size_t sz = 16384;
+            void *a = mmap(NULL, sz, PROT_READ | PROT_WRITE | PROT_EXEC,
+                           MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
+            if (a == MAP_FAILED) {
+              pr(buf, cap, "1) mmap RWX with MAP_JIT: FAILED (errno %d: %s)\n", errno, strerror(errno));
+            } else {
+              pr(buf, cap, "1) mmap RWX with MAP_JIT: allowed\n");
+              probe_try_exec(buf, cap, a, "MAP_JIT memory", 1);
+            }
+            void *b = mmap(NULL, sz, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANON, -1, 0);
+            if (b == MAP_FAILED) {
+              pr(buf, cap, "2) mmap RWX without MAP_JIT: FAILED (errno %d: %s)\n", errno, strerror(errno));
+            } else {
+              pr(buf, cap, "2) mmap RWX without MAP_JIT: allowed\n");
+              probe_try_exec(buf, cap, b, "plain RWX memory", 0);
+            }
+            void *c = mmap(NULL, sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+            if (c != MAP_FAILED) {
+              if (mprotect(c, sz, PROT_READ | PROT_EXEC) == 0)
+                pr(buf, cap, "3) mprotect RW->RX on normal memory: allowed\n");
+              else
+                pr(buf, cap, "3) mprotect RW->RX on normal memory: FAILED (errno %d)\n", errno);
+            }
+            pr(buf, cap, "(If a line above is missing, the system killed the app right there.)\n");
+          }
+
+          static void probe_ptrace(char *buf, size_t cap) {
+            probe_mark("ptrace(PT_TRACE_ME)");
+            int r = ptrace(0 /* PT_TRACE_ME */, 0, NULL, 0);
+            int e = errno;
+            probe_mark("none (last step finished)");
+            pr(buf, cap, "ptrace(PT_TRACE_ME) -> %d%s\n", r, r ? "" : " (ok)");
+            if (r) pr(buf, cap, "  errno %d: %s\n", e, strerror(e));
+            probe_print_flags(buf, cap);
+          }
+
+          // Touches memory in 128 MB steps until the system kills the app. The last
+          // completed total is stored, so the next launch shows the real ceiling.
+          static void probe_memory(probe_log_fn log) {
+            const size_t chunk = 128u * 1024u * 1024u;
+            size_t total = 0;
+            char line[160], mark[160];
+            for (int i = 0; i < 160; i++) {
+              void *p = mmap(NULL, chunk, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+              if (p == MAP_FAILED) {
+                snprintf(line, sizeof line, "mmap failed at %zu MB (errno %d)\n", total >> 20, errno);
+                log(line);
+                break;
+              }
+              for (size_t off = 0; off < chunk; off += 4096) ((volatile char *)p)[off] = (char)(off ^ i);
+              total += chunk;
+              snprintf(mark, sizeof mark, "memory test: reached %zu MB before the system killed the app", total >> 20);
+              probe_mark(mark);
+              snprintf(line, sizeof line, "touched %zu MB (still allowed: %.0f MB)\n", total >> 20,
+                       os_proc_available_memory() / 1048576.0);
+              log(line);
+            }
+            probe_mark("none (memory test ended by itself)");
+          }
+          EOF_CORE
+          cat > probe/probe.m <<'EOF_UI'
+          #import <UIKit/UIKit.h>
+          #include "probe_core.h"
+
+          @interface ProbeVC : UIViewController
+          @property(nonatomic, strong) UITextView *tv;
+          - (void)append:(NSString *)s;
+          @end
+
+          static ProbeVC *gVC;
+          static void probe_ui_log(const char *line) {
+            NSString *s = [NSString stringWithUTF8String:line] ?: @"";
+            dispatch_async(dispatch_get_main_queue(), ^{ [gVC append:s]; });
+          }
+
+          @implementation ProbeVC
+          - (UIButton *)button:(NSString *)title action:(SEL)sel {
+            UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
+            [b setTitle:title forState:UIControlStateNormal];
+            b.titleLabel.font = [UIFont boldSystemFontOfSize:17];
+            [b addTarget:self action:sel forControlEvents:UIControlEventTouchUpInside];
+            return b;
+          }
+          - (void)append:(NSString *)s {
+            self.tv.text = [self.tv.text stringByAppendingString:s];
+            NSRange end = NSMakeRange(self.tv.text.length, 0);
+            [self.tv scrollRangeToVisible:end];
+          }
+          - (void)viewDidLoad {
+            [super viewDidLoad];
+            gVC = self;
+            self.view.backgroundColor = [UIColor systemBackgroundColor];
+            self.tv = [UITextView new];
+            self.tv.editable = NO;
+            self.tv.font = [UIFont monospacedSystemFontOfSize:15 weight:UIFontWeightRegular];
+            UIStackView *row = [[UIStackView alloc] initWithArrangedSubviews:@[
+              [self button:@"Info" action:@selector(doInfo)],
+              [self button:@"JIT test" action:@selector(doJit)],
+              [self button:@"ptrace" action:@selector(doPtrace)],
+              [self button:@"Memory test" action:@selector(doMem)],
+            ]];
+            row.distribution = UIStackViewDistributionFillEqually;
+            row.translatesAutoresizingMaskIntoConstraints = NO;
+            self.tv.translatesAutoresizingMaskIntoConstraints = NO;
+            [self.view addSubview:row];
+            [self.view addSubview:self.tv];
+            UILayoutGuide *g = self.view.safeAreaLayoutGuide;
+            [NSLayoutConstraint activateConstraints:@[
+              [row.topAnchor constraintEqualToAnchor:g.topAnchor constant:8],
+              [row.leadingAnchor constraintEqualToAnchor:g.leadingAnchor constant:8],
+              [row.trailingAnchor constraintEqualToAnchor:g.trailingAnchor constant:-8],
+              [row.heightAnchor constraintEqualToConstant:44],
+              [self.tv.topAnchor constraintEqualToAnchor:row.bottomAnchor constant:8],
+              [self.tv.leadingAnchor constraintEqualToAnchor:g.leadingAnchor constant:8],
+              [self.tv.trailingAnchor constraintEqualToAnchor:g.trailingAnchor constant:-8],
+              [self.tv.bottomAnchor constraintEqualToAnchor:g.bottomAnchor constant:-8],
+            ]];
+
+            NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+            NSString *state = [docs stringByAppendingPathComponent:@"probe_state.txt"];
+            probe_set_state_path(state.UTF8String);
+
+            NSString *name = [NSBundle mainBundle].infoDictionary[@"CFBundleDisplayName"] ?: @"?";
+            [self append:[NSString stringWithFormat:@"== %@  (iOS %@) ==\n", name, [UIDevice currentDevice].systemVersion]];
+            char prev[256];
+            if (probe_read_mark(prev, sizeof prev) > 0 && strncmp(prev, "none", 4) != 0)
+              [self append:[NSString stringWithFormat:@"\n!! LAST RUN ENDED EARLY. It was doing:\n   %s\n\n", prev]];
+            [self doInfo];
+          }
+          - (void)doInfo {
+            char buf[4096] = "";
+            probe_info(buf, sizeof buf);
+            [self append:[NSString stringWithFormat:@"\n-- Info --\n%s", buf]];
+          }
+          - (void)doJit {
+            [self append:@"\n-- JIT test --\n"];
+            char buf[4096] = "";
+            probe_jit(buf, sizeof buf);
+            [self append:[NSString stringWithUTF8String:buf]];
+          }
+          - (void)doPtrace {
+            [self append:@"\n-- ptrace --\n"];
+            char buf[4096] = "";
+            probe_ptrace(buf, sizeof buf);
+            [self append:[NSString stringWithUTF8String:buf]];
+          }
+          - (void)doMem {
+            [self append:@"\n-- Memory test (the app will be closed by the system; reopen it to see the result) --\n"];
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ probe_memory(probe_ui_log); });
+          }
+          @end
+
+          @interface ProbeAppDelegate : UIResponder <UIApplicationDelegate>
+          @property(nonatomic, strong) UIWindow *window;
+          @end
+          @implementation ProbeAppDelegate
+          - (BOOL)application:(UIApplication *)application didFinishLaunchingWithOptions:(NSDictionary *)opts {
+            self.window = [[UIWindow alloc] initWithFrame:[UIScreen mainScreen].bounds];
+            self.window.rootViewController = [ProbeVC new];
+            [self.window makeKeyAndVisible];
+            return YES;
+          }
+          @end
+
+          int main(int argc, char *argv[]) {
+            @autoreleasepool {
+              return UIApplicationMain(argc, argv, nil, NSStringFromClass([ProbeAppDelegate class]));
+            }
+          }
+          EOF_UI
+
+      - name: Compile for iOS 16 (arm64)
+        run: |
+          set -euo pipefail
+          cd probe
+          xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 \
+            -fobjc-arc -O1 -Wall -Wno-unused-function -Wno-deprecated-declarations \
+            -framework UIKit -framework Foundation -o Probe probe.m
+          file Probe
+
+      - name: Package the 10 variants
+        run: |
+          set -euo pipefail
+          brew install ldid
+          python3 - <<'PY'
+
+          import plistlib, subprocess, shutil, pathlib
+          GTA = 'get-task-allow'
+          DYN = 'dynamic-codesigning'
+          MEM = 'com.apple.developer.kernel.increased-memory-limit'
+          EVA = 'com.apple.developer.kernel.extended-virtual-addressing'
+          DBG = 'com.apple.developer.kernel.increased-debugging-memory-limit'
+          MST = 'com.apple.private.memorystatus'
+          NSB = 'com.apple.private.security.no-sandbox'
+          VARIANTS = {
+              'plain': [], 'gta': [GTA], 'dyn': [DYN], 'mem': [MEM], 'eva': [EVA],
+              'mstat': [MST], 'nosb': [NSB], 'B': [GTA, DYN, MEM, EVA],
+              'C': [GTA, DYN, MEM, EVA, DBG, MST], 'gtacs': [GTA],
+          }
+          out = pathlib.Path('dist'); out.mkdir(exist_ok=True)
+          for name, keys in VARIANTS.items():
+              root = pathlib.Path('work') / name
+              app = root / 'Payload' / 'Probe.app'
+              app.mkdir(parents=True)
+              shutil.copy('probe/Probe', app / 'Probe')
+              info = {
+                  'CFBundleExecutable': 'Probe', 'CFBundleIdentifier': 'com.mohammad.probe.' + name,
+                  'CFBundleName': 'Probe', 'CFBundleDisplayName': 'P-' + name,
+                  'CFBundlePackageType': 'APPL', 'CFBundleShortVersionString': '1.0', 'CFBundleVersion': '1',
+                  'CFBundleInfoDictionaryVersion': '6.0', 'CFBundleSupportedPlatforms': ['iPhoneOS'],
+                  'MinimumOSVersion': '16.0', 'LSRequiresIPhoneOS': True, 'UIDeviceFamily': [1, 2],
+                  'UIRequiredDeviceCapabilities': ['arm64'], 'UILaunchScreen': {},
+                  'UISupportedInterfaceOrientations': ['UIInterfaceOrientationPortrait', 'UIInterfaceOrientationLandscapeLeft', 'UIInterfaceOrientationLandscapeRight'],
+              }
+              (app / 'Info.plist').write_bytes(plistlib.dumps(info))
+              ent = root / 'ent.plist'
+              ent.write_bytes(plistlib.dumps({k: True for k in keys}))
+              if name == 'gtacs':
+                  subprocess.run(['codesign', '-f', '-s', '-', '--entitlements', str(ent), str(app)], check=True)
+              else:
+                  subprocess.run(['ldid', '-S' + str(ent), str(app / 'Probe')], check=True)
+              shown = subprocess.run(['ldid', '-e', str(app / 'Probe')], capture_output=True, text=True).stdout
+              print('==', name, 'entitlements:', ' '.join(k.split('.')[-1] for k in keys) or '(none)')
+              ipa = out.resolve() / ('Probe-' + name + '.ipa')
+              subprocess.run(['zip', '-qry', str(ipa), 'Payload'], cwd=root, check=True)
+          print(sorted(p.name for p in out.iterdir()))
+          PY
+
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: probe-ipas
+          path: dist/*.ipa
+          retention-days: 7
+          if-no-files-found: error
