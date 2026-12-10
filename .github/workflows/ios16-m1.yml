@@ -150,21 +150,74 @@ jobs:
           echo "MINOS_BAD=$bad" >> "$GITHUB_ENV"
           exit 0
 
-      - name: Sign for TrollStore and package the IPA
+      - name: Report which system libraries each binary needs (and whether weakly)
+        run: |
+          python3 - <<'PY'
+          import subprocess, pathlib, os, re
+          app = pathlib.Path(os.environ['APP_DIR'])
+          rows = []
+          for f in sorted(p for p in app.rglob('*') if p.is_file()):
+              out = subprocess.run(['file', str(f)], capture_output=True, text=True).stdout
+              if 'Mach-O' not in out:
+                  continue
+              text = subprocess.run(['xcrun', 'otool', '-l', str(f)], capture_output=True, text=True).stdout
+              cmd = None
+              for line in text.splitlines():
+                  m = re.match(r'\s+cmd (LC_\w+)', line)
+                  if m:
+                      cmd = m.group(1)
+                  m = re.match(r'\s+name (\S+)', line)
+                  if m and cmd in ('LC_LOAD_DYLIB', 'LC_LOAD_WEAK_DYLIB', 'LC_REEXPORT_DYLIB'):
+                      lib = m.group(1)
+                      if lib.startswith(('/System/', '/usr/lib/')):
+                          rows.append((lib, 'weak' if 'WEAK' in cmd else 'STRONG', str(f.relative_to(app))))
+          with open('deps-report.txt', 'w') as out:
+              for lib, kind, where in sorted(set(rows)):
+                  out.write(f'{kind:6} {lib}   <- {where}\n')
+          print(len(rows), 'system library references written to deps-report.txt')
+          PY
+
+      - name: Sign for TrollStore and package three test variants
         run: |
           set -euo pipefail
           brew install ldid
-          ldid -Sios16/entitlements.plist "$APP_DIR/Runner"
-          rm -rf dist/ipa && mkdir -p dist/ipa/Payload
-          cp -R "$APP_DIR" dist/ipa/Payload/
-          (cd dist/ipa && zip -qry ../RewindBox-ios16-m1.ipa Payload)
-          ls -la dist/RewindBox-ios16-m1.ipa
+          # Ad-hoc sign every nested binary (frameworks, dylibs) with no entitlements.
+          while IFS= read -r f; do
+            if file "$f" | grep -q 'Mach-O'; then ldid -S "$f"; fi
+          done < <(find "$APP_DIR" -type f ! -path "$APP_DIR/Runner")
+          # Three variants of the main executable's permissions.
+          cat > ios16/ent-plain.plist <<'EOF'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict/></plist>
+          EOF
+          cat > ios16/ent-nonprivate.plist <<'EOF'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+          <key>get-task-allow</key><true/>
+          <key>dynamic-codesigning</key><true/>
+          <key>com.apple.developer.kernel.increased-memory-limit</key><true/>
+          <key>com.apple.developer.kernel.extended-virtual-addressing</key><true/>
+          </dict></plist>
+          EOF
+          mkdir -p dist
+          for variant in "A-plain:ios16/ent-plain.plist" "B-nonprivate:ios16/ent-nonprivate.plist" "C-full:ios16/entitlements.plist"; do
+            name="${variant%%:*}"; ent="${variant#*:}"
+            rm -rf dist/work && mkdir -p dist/work/Payload
+            cp -R "$APP_DIR" dist/work/Payload/
+            ldid -S"$ent" dist/work/Payload/Runner.app/Runner
+            echo "== $name entitlements:"; ldid -e dist/work/Payload/Runner.app/Runner | head -20
+            (cd dist/work && zip -qry "../RewindBox-ios16-$name.ipa" Payload)
+          done
+          rm -rf dist/work
+          ls -la dist/*.ipa
 
-      - name: Upload IPA (kept 3 days)
+      - name: Upload IPAs (kept 3 days)
         uses: actions/upload-artifact@v4
         with:
-          name: RewindBox-iOS16-M1-ipa
-          path: dist/RewindBox-ios16-m1.ipa
+          name: RewindBox-iOS16-M1-ipas
+          path: dist/*.ipa
           retention-days: 3
           if-no-files-found: error
 
@@ -177,6 +230,7 @@ jobs:
             build-cores.log
             xcodebuild.log
             minos-report.txt
+            deps-report.txt
             dist/libretro/identity.json
           retention-days: 7
           if-no-files-found: ignore
