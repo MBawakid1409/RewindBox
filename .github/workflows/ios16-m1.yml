@@ -155,6 +155,35 @@ jobs:
           cp dist/libretro/identity.json "$APP_DIR/Libretro-native-identity.json"
           echo "cores embedded: $(ls "$APP_DIR/Frameworks" | grep -c '_libretro.framework')"
 
+      - name: Build the libc++ compatibility shim (iOS 16.2 lacks __libcpp_verbose_abort)
+        run: |
+          set -euo pipefail
+          mkdir -p shim
+          cat > shim/shim.c <<'EOF_SHIM'
+          #include <stdarg.h>
+          #include <stdio.h>
+          #include <stdlib.h>
+          /* std::__1::__libcpp_verbose_abort(char const*, ...) was added to the system
+             libc++ after iOS 16.2. Cores built with a newer SDK call it from hardened
+             asserts; define it here and re-export everything else from the real libc++. */
+          __attribute__((visibility("default"), noreturn))
+          void cxx_verbose_abort_shim(const char *format, ...) __asm__("__ZNSt3__122__libcpp_verbose_abortEPKcz");
+          void cxx_verbose_abort_shim(const char *format, ...) {
+            va_list args;
+            va_start(args, format);
+            vfprintf(stderr, format, args);
+            va_end(args);
+            fputc('\n', stderr);
+            abort();
+          }
+          EOF_SHIM
+          xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 -dynamiclib -O1 \
+            -o shim/libcxxfix.dylib shim/shim.c \
+            -install_name @rpath/libcxxfix.dylib -Wl,-reexport-lc++
+          { echo "== exports:"; nm -gU shim/libcxxfix.dylib; echo "== links:"; otool -L shim/libcxxfix.dylib; vtool -show-build shim/libcxxfix.dylib | grep -E "minos|platform"; } | tee shim-check.txt
+          nm -gU shim/libcxxfix.dylib | grep -q "__ZNSt3__122__libcpp_verbose_abortEPKcz"
+          cp shim/libcxxfix.dylib "$APP_DIR/Frameworks/libcxxfix.dylib"
+
       - name: Check every binary's minimum iOS (must be 16.2 or lower)
         run: |
           set +e
@@ -257,6 +286,7 @@ jobs:
           path: |
             build-cores.log
             core-probe.txt
+            shim-check.txt
             xcodebuild.log
             minos-report.txt
             deps-report.txt
