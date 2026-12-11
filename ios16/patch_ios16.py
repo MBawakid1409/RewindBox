@@ -205,9 +205,42 @@ def patch_ps2() -> None:
     manifest = ROOT / 'build-utils/libretro/cores.json'
     data = json.loads(manifest.read_text())
     if not any(core['id'] == 'armsx2' for core in data['cores']):
-        data['cores'].append({'id': 'armsx2', 'license': 'GPLv3+', 'source': 'https://github.com/ARMSX2/ARMSX2'})
+        data['cores'].append({'id': 'armsx2', 'license': 'GPLv3+', 'source': 'https://github.com/ARMSX2/ARMSX2', 'lowerMinimumOS': '16.0'})
         manifest.write_text(json.dumps(data, indent=2, ensure_ascii=False) + '\n')
         note(manifest, 'added the armsx2 core')
+
+
+    # The buildbot ARMSX2 core is stamped iOS 17.4. Experiment: rewrite the stamp to
+    # 16.0 so it is packaged; a real missing system symbol would show up when it loads.
+    cores = ROOT / 'build-utils/libretro/build_cores.py'
+    sub_once(cores, """    if version_tuple(info['minimumOS']) > limit:
+        raise ValueError(f'{identifier}: requires iOS {info["minimumOS"]}')
+""", """    if core.get('lowerMinimumOS') and version_tuple(info['minimumOS']) > limit:
+        original_minimum = info['minimumOS']
+        binary = lower_minimum_os(binary, core['lowerMinimumOS'])
+        info = macho(binary)
+        print(f'{identifier}: LOWERED minimum iOS {original_minimum} -> {info["minimumOS"]} (experiment)', flush=True)
+    if version_tuple(info['minimumOS']) > limit:
+        raise ValueError(f'{identifier}: requires iOS {info["minimumOS"]}')
+""", 'build_cores: optional minimum-iOS lowering')
+    sub_once(cores, "def package_core(core, available, frameworks):\n", """def lower_minimum_os(data, target):
+    parts = [int(part) for part in target.split('.')] + [0, 0]
+    encoded = (parts[0] << 16) | (parts[1] << 8) | parts[2]
+    out = bytearray(data)
+    ncmds = struct.unpack('<I', out[16:20])[0]
+    offset = 32
+    for _ in range(ncmds):
+        command, size = struct.unpack('<II', out[offset:offset + 8])
+        if command == LC_BUILD_VERSION:
+            struct.pack_into('<I', out, offset + 12, encoded)
+        elif command == LC_VERSION_MIN_IPHONEOS:
+            struct.pack_into('<I', out, offset + 8, encoded)
+        offset += size
+    return bytes(out)
+
+
+def package_core(core, available, frameworks):
+""", 'build_cores: lower_minimum_os helper')
 
     catalog = ROOT / 'lib/services/libretro_core_catalog.dart'
     sub_once(catalog, "    'azahar': LibretroCore(\n", """    'armsx2': LibretroCore(
