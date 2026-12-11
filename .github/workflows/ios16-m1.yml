@@ -177,7 +177,7 @@ jobs:
           print(len(rows), 'system library references written to deps-report.txt')
           PY
 
-      - name: Sign for TrollStore and package three test variants
+      - name: Sign for TrollStore and package test variants
         run: |
           set -euo pipefail
           brew install ldid
@@ -185,24 +185,29 @@ jobs:
           while IFS= read -r f; do
             if file "$f" | grep -q 'Mach-O'; then ldid -S "$f"; fi
           done < <(find "$APP_DIR" -type f ! -path "$APP_DIR/Runner")
-          # Three variants of the main executable's permissions.
-          cat > ios16/ent-plain.plist <<'EOF'
-          <?xml version="1.0" encoding="UTF-8"?>
-          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-          <plist version="1.0"><dict/></plist>
-          EOF
-          cat > ios16/ent-nonprivate.plist <<'EOF'
-          <?xml version="1.0" encoding="UTF-8"?>
-          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-          <plist version="1.0"><dict>
-          <key>get-task-allow</key><true/>
-          <key>dynamic-codesigning</key><true/>
-          <key>com.apple.developer.kernel.increased-memory-limit</key><true/>
-          <key>com.apple.developer.kernel.extended-virtual-addressing</key><true/>
-          </dict></plist>
-          EOF
+          # Probe results on iPadOS 16.2: the dynamic-codesigning entitlement makes the
+          # app die at launch, so it is NOT used. JIT comes from get-task-allow plus
+          # TrollStore "Open with JIT" (same as RetroArch). Memory from increased-memory-limit.
+          mk() {  # mk <file> <key>...
+            f="$1"; shift
+            {
+              echo '<?xml version="1.0" encoding="UTF-8"?>'
+              echo '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">'
+              echo '<plist version="1.0"><dict>'
+              for k in "$@"; do echo "<key>$k</key><true/>"; done
+              echo '</dict></plist>'
+            } > "$f"
+          }
+          GTA=get-task-allow
+          MEM=com.apple.developer.kernel.increased-memory-limit
+          EVA=com.apple.developer.kernel.extended-virtual-addressing
+          DBG=com.apple.developer.kernel.increased-debugging-memory-limit
+          mk ios16/ent-A.plist
+          mk ios16/ent-D.plist $GTA $MEM $EVA
+          mk ios16/ent-E.plist $GTA $MEM $EVA $DBG
+          mk ios16/ent-F.plist $GTA $MEM
           mkdir -p dist
-          for variant in "A-plain:ios16/ent-plain.plist" "B-nonprivate:ios16/ent-nonprivate.plist" "C-full:ios16/entitlements.plist"; do
+          for variant in "A-plain:ios16/ent-A.plist" "D-jit-mem-eva:ios16/ent-D.plist" "E-jit-mem-eva-dbg:ios16/ent-E.plist" "F-jit-mem:ios16/ent-F.plist"; do
             name="${variant%%:*}"; ent="${variant#*:}"
             rm -rf dist/work && mkdir -p dist/work/Payload
             cp -R "$APP_DIR" dist/work/Payload/
