@@ -189,11 +189,116 @@ def patch_libretro_packaging() -> None:
         note(script, 'cores above the iOS floor are skipped instead of aborting')
 
 
+def sub_once(path: Path, old: str, new: str, label: str) -> None:
+    """Replace `old` by `new` in `path`; skip when already applied, fail when the file drifted."""
+    text = path.read_text()
+    if (new and new in text) or (not new and old not in text):
+        return
+    assert old in text, f'{path}: pattern for "{label}" not found (upstream drifted)'
+    path.write_text(text.replace(old, new, 1))
+    note(path, label)
+
+
+def patch_ps2() -> None:
+    """PlayStation 2 through the official ARMSX2 Libretro core (no native engine)."""
+    import json
+    manifest = ROOT / 'build-utils/libretro/cores.json'
+    data = json.loads(manifest.read_text())
+    if not any(core['id'] == 'armsx2' for core in data['cores']):
+        data['cores'].append({'id': 'armsx2', 'license': 'GPLv3+', 'source': 'https://github.com/ARMSX2/ARMSX2'})
+        manifest.write_text(json.dumps(data, indent=2, ensure_ascii=False) + '\n')
+        note(manifest, 'added the armsx2 core')
+
+    catalog = ROOT / 'lib/services/libretro_core_catalog.dart'
+    sub_once(catalog, "    'azahar': LibretroCore(\n", """    'armsx2': LibretroCore(
+      id: 'armsx2',
+      displayName: 'ARMSX2',
+      extensions: {
+        'iso', 'bin', 'chd', 'cso', 'zso', 'ciso', 'gz', 'mdf', 'nrg', 'img', 'elf',
+        'irx', 'm3u', 'dump',
+      },
+      preferredHardwareContext: LibretroHardwareContext.vulkan,
+    ),
+    'azahar': LibretroCore(
+""", 'catalog: armsx2 core')
+    sub_once(catalog,
+             "    '3ds': LibretroSystemBinding(coreId: 'azahar', console: '3ds', achievementsConsoleId: 62),\n",
+             "    '3ds': LibretroSystemBinding(coreId: 'azahar', console: '3ds', achievementsConsoleId: 62),\n"
+             "    'ps2': LibretroSystemBinding(coreId: 'armsx2', console: 'ps2', achievementsConsoleId: 21),\n",
+             'catalog: ps2 binding')
+    sub_once(catalog, "    'psp': LibretroConsole(\n", """    'ps2': LibretroConsole(
+      id: 'ps2',
+      name: 'PlayStation 2',
+      width: 640,
+      height: 448,
+      importSystem: 'ps2',
+      catalogSystems: ['ps2'],
+    ),
+    'psp': LibretroConsole(
+""", 'catalog: ps2 console')
+
+    consoles = ROOT / 'lib/services/console_catalog.dart'
+    sub_once(consoles, """      const ConsoleEntry(
+        id: 'ps2',
+        name: 'PlayStation 2',
+        engine: ConsoleEngine.armsx2,
+        importSystem: 'ps2',
+        systems: <String>{'ps2'},
+      ),
+""", '', 'console_catalog: drop the native ps2 entry')
+
+    classes = ROOT / 'packages/libretro_internal_bridge/ios/Classes'
+    imap = classes / 'LibretroInputMap.m'
+    sub_once(imap, '@"n64", @"psx", @"psp", @"3ds",', '@"n64", @"psx", @"ps2", @"psp", @"3ds",', 'input map: console list')
+    sub_once(imap, '_playStation = [console isEqualToString:@"psx"] || [console isEqualToString:@"psp"];',
+             '_playStation = [console isEqualToString:@"psx"] || [console isEqualToString:@"ps2"] || [console isEqualToString:@"psp"];',
+             'input map: ps2 is a PlayStation')
+    sub_once(imap, '  } else if ([console isEqualToString:@"psx"]) {\n', """  } else if ([console isEqualToString:@"ps2"]) {
+    // ARMSX2: DualShock 2 on the RetroPad, both analog sticks.
+    button(@"a", @"○", RETRO_DEVICE_ID_JOYPAD_A);
+    button(@"b", @"✕", RETRO_DEVICE_ID_JOYPAD_B);
+    button(@"x", @"△", RETRO_DEVICE_ID_JOYPAD_X);
+    button(@"y", @"□", RETRO_DEVICE_ID_JOYPAD_Y);
+    button(@"l", @"L1", RETRO_DEVICE_ID_JOYPAD_L);
+    button(@"r", @"R1", RETRO_DEVICE_ID_JOYPAD_R);
+    button(@"l2", @"L2", RETRO_DEVICE_ID_JOYPAD_L2);
+    button(@"r2", @"R2", RETRO_DEVICE_ID_JOYPAD_R2);
+    button(@"l3", @"L3", RETRO_DEVICE_ID_JOYPAD_L3);
+    button(@"r3", @"R3", RETRO_DEVICE_ID_JOYPAD_R3);
+    button(@"start", @"START", RETRO_DEVICE_ID_JOYPAD_START);
+    button(@"select", @"SELECT", RETRO_DEVICE_ID_JOYPAD_SELECT);
+    stick(@"leftStick", 0);
+    stick(@"rightStick", 1);
+    _hasLeftStick = YES;
+    _hasRightStick = YES;
+  } else if ([console isEqualToString:@"psx"]) {
+""", 'input map: ps2 layout')
+
+    skins = classes / 'LibretroDefaultSkins.m'
+    sub_once(skins, '  } else if ([console isEqualToString:@"psx"]) {\n    style =',
+             '  } else if (DefaultIs(console, @[ @"psx", @"ps2" ])) {\n    style =', 'default skins: ps2 colours')
+    sub_once(skins, 'DefaultIs(console, @[ @"psx", @"psp" ])', 'DefaultIs(console, @[ @"psx", @"ps2", @"psp" ])', 'default skins: symbols')
+    sub_once(skins, '@[ @"snes", @"nds", @"3ds", @"psx", @"psp", @"uze", @"chf" ]',
+             '@[ @"snes", @"nds", @"3ds", @"psx", @"ps2", @"psp", @"uze", @"chf" ]', 'default skins: face buttons')
+    sub_once(skins, 'if ([console isEqualToString:@"3ds"] && map.hasRightStick) {',
+             'if (([console isEqualToString:@"3ds"] || [console isEqualToString:@"ps2"]) && map.hasRightStick) {',
+             'default skins: right stick')
+    sub_once(skins, 'DefaultIs(console, @[ @"psx", @"3ds" ])', 'DefaultIs(console, @[ @"psx", @"ps2", @"3ds" ])',
+             'default skins: shoulders')
+
+    compat = classes / 'LibretroSkinCompatibility.m'
+    sub_once(compat, '      @"psx" : snes,\n', '      @"psx" : snes,\n      @"ps2" : snes,\n', 'skin compat: ps2 inputs')
+    sub_once(compat, '      @"psx" : @[ @"select", @"l2", @"r2" ],\n',
+             '      @"psx" : @[ @"select", @"l2", @"r2" ],\n      @"ps2" : @[ @"select", @"l2", @"r2", @"rightStick" ],\n',
+             'skin compat: ps2 optional inputs')
+
+
 def main() -> int:
     lower_podspecs()
     disable_plugins()
     patch_translation()
     patch_libretro_packaging()
+    patch_ps2()
     print(f'{len(changed)} edits')
     for line in changed:
         print(' -', line)
