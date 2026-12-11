@@ -189,9 +189,11 @@ def patch_libretro_packaging() -> None:
         note(script, 'cores above the iOS floor are skipped instead of aborting')
 
 
-def sub_once(path: Path, old: str, new: str, label: str) -> None:
+def sub_once(path: Path, old: str, new: str, label: str, marker: str = '') -> None:
     """Replace `old` by `new` in `path`; skip when already applied, fail when the file drifted."""
     text = path.read_text()
+    if marker and marker in text:
+        return
     if (new and new in text) or (not new and old not in text):
         return
     assert old in text, f'{path}: pattern for "{label}" not found (upstream drifted)'
@@ -204,11 +206,64 @@ def patch_ps2() -> None:
     import json
     manifest = ROOT / 'build-utils/libretro/cores.json'
     data = json.loads(manifest.read_text())
-    if not any(core['id'] == 'armsx2' for core in data['cores']):
-        data['cores'].append({'id': 'armsx2', 'license': 'GPLv3+', 'source': 'https://github.com/ARMSX2/ARMSX2', 'lowerMinimumOS': '16.0'})
+    wanted = [
+        # The buildbot ARMSX2 core is stamped iOS 17.4 and needs a libc++ symbol that
+        # iOS 16.2 lacks: restamp it and send its libc++ lookups through a small shim.
+        ('armsx2', 'GPLv3+', 'https://github.com/ARMSX2/ARMSX2',
+         {'lowerMinimumOS': '16.0', 'libcxxShim': '@rpath/libcxxfix.dylib'}),
+        # Two more PS2 cores that are honestly built for iOS 12 and later.
+        ('pcsx2', 'GPLv3+', 'https://github.com/libretro/pcsx2', {}),
+        ('play', 'BSD-2-Clause', 'https://github.com/jpd002/Play-', {}),
+    ]
+    dirty = False
+    for core_id, license_name, source, extra in wanted:
+        entry = next((core for core in data['cores'] if core['id'] == core_id), None)
+        if entry is None:
+            entry = {'id': core_id, 'license': license_name, 'source': source}
+            data['cores'].append(entry)
+            dirty = True
+        for key, value in extra.items():
+            if entry.get(key) != value:
+                entry[key] = value
+                dirty = True
+    if dirty:
         manifest.write_text(json.dumps(data, indent=2, ensure_ascii=False) + '\n')
-        note(manifest, 'added the armsx2 core')
+        note(manifest, 'added the armsx2, pcsx2 and play cores')
 
+    sub_once(ROOT / 'build-utils/libretro/build_cores.py', "def package_core(core, available, frameworks):\n", """def redirect_dependency(data, old, new):
+    out = bytearray(data)
+    ncmds = struct.unpack('<I', out[16:20])[0]
+    offset = 32
+    found = False
+    for _ in range(ncmds):
+        command, size = struct.unpack('<II', out[offset:offset + 8])
+        if command in (LC_LOAD_DYLIB, LC_LOAD_WEAK_DYLIB, LC_REEXPORT_DYLIB):
+            name_offset = struct.unpack_from('<I', out, offset + 8)[0]
+            start, end = offset + name_offset, offset + size
+            if bytes(out[start:end]).split(b'\\0', 1)[0] == old.encode():
+                if len(new) + 1 > end - start:
+                    raise ValueError(f'{new} does not fit where {old} was')
+                out[start:end] = new.encode() + b'\\0' * (end - start - len(new))
+                found = True
+        offset += size
+    if not found:
+        raise ValueError(f'{old} is not a dependency')
+    return bytes(out)
+
+
+def package_core(core, available, frameworks):
+""", 'build_cores: redirect_dependency helper', 'def redirect_dependency(')
+    sub_once(ROOT / 'build-utils/libretro/build_cores.py', "    check_dependencies(identifier, info)\n    executable = f'{identifier}_libretro'\n",
+             """    if core.get('libcxxShim'):
+        binary = redirect_dependency(binary, '/usr/lib/libc++.1.dylib', core['libcxxShim'])
+        info = macho(binary)
+        print(f'{identifier}: libc++ lookups redirected to {core["libcxxShim"]}', flush=True)
+    check_dependencies(identifier, info)
+    executable = f'{identifier}_libretro'
+""", 'build_cores: use the libc++ shim')
+    sub_once(ROOT / 'build-utils/libretro/build_cores.py', "        if dependency == '@rpath/MoltenVK.framework/MoltenVK':\n            continue\n",
+             "        if dependency == '@rpath/MoltenVK.framework/MoltenVK':\n            continue\n        if dependency == '@rpath/libcxxfix.dylib':\n            continue\n",
+             'build_cores: allow the libc++ shim dependency')
 
     # The buildbot ARMSX2 core is stamped iOS 17.4. Experiment: rewrite the stamp to
     # 16.0 so it is packaged; a real missing system symbol would show up when it loads.
@@ -240,7 +295,7 @@ def patch_ps2() -> None:
 
 
 def package_core(core, available, frameworks):
-""", 'build_cores: lower_minimum_os helper')
+""", 'build_cores: lower_minimum_os helper', 'def lower_minimum_os(')
 
     catalog = ROOT / 'lib/services/libretro_core_catalog.dart'
     sub_once(catalog, "    'azahar': LibretroCore(\n", """    'armsx2': LibretroCore(
@@ -252,12 +307,26 @@ def package_core(core, available, frameworks):
       },
       preferredHardwareContext: LibretroHardwareContext.vulkan,
     ),
+    'pcsx2': LibretroCore(
+      id: 'pcsx2',
+      displayName: 'PCSX2',
+      extensions: {
+        'iso', 'bin', 'chd', 'cso', 'zso', 'ciso', 'gz', 'mdf', 'nrg', 'img', 'elf',
+        'irx', 'm3u', 'dump',
+      },
+    ),
+    'play': LibretroCore(
+      id: 'play',
+      displayName: 'Play!',
+      extensions: {'iso', 'bin', 'cue', 'chd', 'cso', 'zso', 'isz', 'elf', 'm3u'},
+      preferredHardwareContext: LibretroHardwareContext.openGLES3,
+    ),
     'azahar': LibretroCore(
 """, 'catalog: armsx2 core')
     sub_once(catalog,
              "    '3ds': LibretroSystemBinding(coreId: 'azahar', console: '3ds', achievementsConsoleId: 62),\n",
              "    '3ds': LibretroSystemBinding(coreId: 'azahar', console: '3ds', achievementsConsoleId: 62),\n"
-             "    'ps2': LibretroSystemBinding(coreId: 'armsx2', console: 'ps2', achievementsConsoleId: 21),\n",
+             "    'ps2': LibretroSystemBinding(coreId: 'armsx2', console: 'ps2', alternatives: ['pcsx2', 'play'], achievementsConsoleId: 21),\n",
              'catalog: ps2 binding')
     sub_once(catalog, "    'psp': LibretroConsole(\n", """    'ps2': LibretroConsole(
       id: 'ps2',
