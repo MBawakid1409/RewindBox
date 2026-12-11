@@ -46,6 +46,29 @@ jobs:
           python3 build-utils/libretro/build_cores.py dist/libretro 2>&1 | tee build-cores.log
           echo "--- skipped:"; grep '^SKIPPED' build-cores.log || echo "(none)"
 
+      - name: Probe candidate heavy cores (minimum iOS and imports)
+        continue-on-error: true
+        run: |
+          set +e
+          : > core-probe.txt
+          base=https://buildbot.libretro.com/nightly/apple/ios-arm64/latest
+          for n in armsx2_libretro pcsx2_libretro dolphin_libretro cemu_libretro play_libretro_ios flycast_libretro azahar_libretro_ios; do
+            rm -rf probe-core && mkdir probe-core
+            if curl -fsSL -o probe-core/c.zip "$base/$n.dylib.zip" || curl -fsSL -o probe-core/c.zip "$base/${n}_ios.dylib.zip"; then
+              unzip -qo probe-core/c.zip -d probe-core
+              f=$(ls probe-core/*.dylib 2>/dev/null | head -1)
+              echo "== $n" >> core-probe.txt
+              vtool -show-build "$f" 2>&1 | grep -E "platform|minos|sdk" >> core-probe.txt
+              echo "-- links:" >> core-probe.txt
+              otool -L "$f" | tail -n +2 | awk '{print $1}' >> core-probe.txt
+              echo "-- weak:" >> core-probe.txt
+              otool -l "$f" | grep -B2 -A3 LC_LOAD_WEAK_DYLIB | grep name | awk '{print $2}' >> core-probe.txt
+            else
+              echo "== $n: not published under that name" >> core-probe.txt
+            fi
+          done
+          cat core-probe.txt
+
       - name: Generate iOS host
         run: |
           set -euo pipefail
@@ -233,6 +256,7 @@ jobs:
           name: diagnostics
           path: |
             build-cores.log
+            core-probe.txt
             xcodebuild.log
             minos-report.txt
             deps-report.txt
